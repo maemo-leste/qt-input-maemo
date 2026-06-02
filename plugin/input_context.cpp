@@ -61,10 +61,13 @@ QHildonInputContext::QHildonInputContext() :
   QXcb::initialiseHildonComEnums();
 
   // long press timer
-  m_longPressTimer = new QTimer(this);
-  m_longPressTimer->setInterval(DEFAULT_LONG_PRESS_TIMEOUT);
-  m_longPressTimer->setSingleShot(true);
-  connect(m_longPressTimer, &QTimer::timeout, this, &QHildonInputContext::onLongPressDetected);
+  m_long_press_hold_cancel_timer = new QTimer(this);
+  m_long_press_hold_cancel_timer->setSingleShot(true);
+  // this timeout is the amount of time to wait until we know
+  // that we're not repeating keys anymore. We cannot rely on
+  // isAutoRepeat.
+  m_long_press_hold_cancel_timer->setInterval(300);
+  connect(m_long_press_hold_cancel_timer, &QTimer::timeout, this, &QHildonInputContext::onLongPressResetState);
 
   QXcb::clearMappings();
 }
@@ -99,6 +102,8 @@ bool QHildonInputContext::filterEvent(const QEvent *event) {
   return false;
 }
 
+void QHildonInputContext::onLongPressResetState() { m_long_press_committed = false; }
+
 /*! \internal
  * Filters spontaneous keyevents then elaborates them and updates the Hildon Main UI
  * via xcb. In some cases it creates and posts a new keyevent
@@ -123,39 +128,102 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
 
   Qt::KeyboardModifiers modifiers = event->modifiers();
   bool isAutoRepeat = event->isAutoRepeat();
+  bool isControlKey = qtkeycode == Qt::Key_Return || qtkeycode == Qt::Key_Enter || keysym == GDK_ISO_ENTER || qtkeycode == Qt::Key_Backspace;
   QString commitString;
 
   if (event->type() == QEvent::KeyPress)
     m_lastCommitString.clear();
 
-  // QKeyEvents sent to Qt5 widgets may not always have the auto-repeat flag set correctly.
-  // To handle this, we manually detect auto-repeat by checking if an XCB KeyPress
-  // event for the same keycode is already queued when a KeyRelease is received.
-  // This is a simplified workaround similar to Qt4's approach for X11, and is sufficient
-  // for N900-like X11 servers. Qt's internal key mapping (qkeymapper_x11.cpp) uses
-  // a more robust method, but this lightweight check works for our case.
-  if (!isLongPress) {
-    static quint32 lastRepeatedKeycode = 0;
+  if (lastRepeatedKeycode && lastRepeatedKeycode == keycode)
+    isAutoRepeat = true;
 
-    if (event->type() == QEvent::KeyRelease) {
-      lastRepeatedKeycode = 0;
+  // long press functionality
+  // note: differs from the Qt4 code @ qt-x11-maemo
+  // 1) if this branch hits, we're at the end of a long-press at which point we need to replace a character
+  // 2) We detect this early, condition: m_long_press_enabled && isAutoRepeat
+  // 3) We immediately replace the character with its level 3 equivalent
+  // 4) Via `m_long_press_hold_cancel_timer` we wait till the user has quit long-pressing
+  //    at which point we reset the state
+  if (m_long_press_enabled && !isControlKey && isAutoRepeat && !m_long_press_committed) {
+    const int oldMask = m_mask;
 
-      // poll for the next event without blocking
-      xcb_generic_event_t *xcbEvent = xcb_poll_for_event(QXcb::CONNECTION);
-      if (xcbEvent) {
-        if ((xcbEvent->response_type & ~0x80) == XCB_KEY_PRESS) {
-          auto *keyPress = reinterpret_cast<xcb_key_press_event_t *>(xcbEvent);
-          if (keyPress->detail == keycode) {
-            isAutoRepeat = true;
-            lastRepeatedKeycode = keycode;
-          }
-        }
-        free(xcbEvent); // free the polled event
-      }
-    } else if (event->type() == QEvent::KeyPress) {
-      if (lastRepeatedKeycode && lastRepeatedKeycode == keycode)
-        isAutoRepeat = true;
+    cancelPreedit();
+
+    if (m_mask & HILDON_IM_LEVEL_LOCK_MASK)
+      m_mask &= ~(HILDON_IM_LEVEL_LOCK_MASK | HILDON_IM_LEVEL_STICKY_MASK);
+    else
+      m_mask |= HILDON_IM_LEVEL_STICKY_MASK;
+
+    xkb_keysym_t keysymOut;
+
+    // note: perhaps similar to: QXcb::getKeySymForLevel(keycode, LOCKABLE_LEVEL);
+    commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_LEVEL_MASK, keysymOut);
+
+    // empty = no associated level3 key, use base level
+    // this replicates behavior in gtk input fields; long-pressing keys
+    // with an unknown level3 associated will result in a single
+    // character (and not repeat).
+    if (commitString.isEmpty()) {
+      KeySym ks = QXcb::getKeySymForLevel(keycode, BASE_LEVEL);
+      commitString = QXcb::maemo5TranslateKeySym(ks);
     }
+
+    // keydown
+    auto *press = new QKeyEvent(
+      QEvent::KeyPress,
+      qtkeycode,
+      modifiers,
+      keycode,
+      keysym,
+      state,
+      commitString,
+      false,
+      static_cast<ushort>(commitString.size())
+    );
+
+    QCoreApplication::sendEvent(keywidget, press);
+
+    // keyup
+    auto *release = new QKeyEvent(
+      QEvent::KeyRelease,
+      qtkeycode,
+      modifiers,
+      keycode,
+      keysym,
+      state,
+      QString(),
+      false,
+      0
+    );
+
+    QCoreApplication::sendEvent(keywidget, release);
+
+    sendKey(keywidget, Qt::Key_Left);
+    sendKey(keywidget, Qt::Key_Backspace);
+    sendKey(keywidget, Qt::Key_Right);
+
+    m_mask = oldMask;
+    m_long_press_committed = true;
+    m_long_press_current_keycode = keycode;
+    ++m_long_press_release_counter;
+    return true;
+  }
+
+  if (m_long_press_committed) {
+    if (event->type() == QEvent::KeyRelease)
+      --m_long_press_release_counter;
+
+    if (m_long_press_current_keycode == keycode &&
+        m_long_press_release_counter > 0) {
+      // as long as m_long_press_committed is active, we will
+      // not consume the same repeating keys. This prevents
+      // multiple long-press actions whilst in long-press.
+      m_long_press_hold_cancel_timer->start();
+      return true;
+    }
+
+    // reset
+    m_long_press_committed = false;
   }
 
   qDebug() << "HIM: filterKey"
@@ -176,11 +244,6 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     m_lastKeyWidget = keywidget;
     m_lastQtKeyCode = 0;
     m_combiningChar = m_plainCombiningChar = QChar();
-  }
-
-  if (!isAutoRepeat && !isLongPress) {
-    m_longPressTimer->stop();
-    m_longPressKeyEvent.reset(nullptr);
   }
 
   // drop auto-repeated keys for COMPOSE_KEY
@@ -287,8 +350,8 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     keysym = keysymOut;
   }
   else if (m_options & HILDON_IM_LOCK_LEVEL) {
-      KeySym ks = QXcb::getKeySymForLevel(keycode, LOCKABLE_LEVEL);
-      QString string = QXcb::maemo5TranslateKeySym(ks);
+    KeySym ks = QXcb::getKeySymForLevel(keycode, LOCKABLE_LEVEL);
+    QString string = QXcb::maemo5TranslateKeySym(ks);
 
     qDebug() << "HIM: LOCK_LEVEL: mapped to KeySym:" << QString::number(int(ks), 16)
        << "Text length:" << string.length()
@@ -302,6 +365,11 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
 
       QXcb::xcbConvertCase(ks, lower, upper);
 
+      qDebug() << "HIM: LOCK_LEVEL case conversion"
+        << "lower:" << QString::number((quint32)lower, 16)
+        << "upper:" << QString::number((quint32)upper, 16)
+        << "isShifted:" << isShifted;
+
       if (string.at(0).isPrint()) {
         if (isShifted) {
           commitString = string.toUpper();
@@ -310,15 +378,26 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
           commitString = string.toLower();
           keysym = lower;
         }
+
+        qDebug() << "HIM: LOCK_LEVEL final"
+          << "commitString:" << commitString
+          << "keysym:" << QString::number((quint32)keysym, 16);
       }
     }
   }
   // 6. Shift lock or holding the shift down forces uppercase, ignoring autocap
   else if (isShifted) {
     xkb_keysym_t keysymOut;
-    qDebug() << "commitStr" << commitString;
+
+    qDebug() << "HIM: shifted translation start"
+      << "existing commitString:" << commitString;
+
     commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_SHIFT_MASK, keysymOut);
-    qDebug() << commitString;
+
+    qDebug() << "HIM: shifted translation result"
+      << "commitString:" << commitString
+      << "keysymOut:" << QString::number((quint32)keysymOut, 16);
+
     keysym = keysymOut;
   }
 
@@ -386,12 +465,15 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     if (qtkeycode != Qt::Key_Shift ) {
       /* If not locked, pressing any character resets shift state */
       if ((m_mask & HILDON_IM_SHIFT_LOCK_MASK) == 0) {
+        qDebug() << "HIM: clearing shift sticky mask";
         m_mask &= ~HILDON_IM_SHIFT_STICKY_MASK;
       }
     }
-    if (qtkeycode != LEVEL_KEY || !isAltRKey(event)) {
+
+    if (qtkeycode != LEVEL_KEY && !isAltRKey(event)) {
       /* If not locked, pressing any character resets level state */
       if ((m_mask & HILDON_IM_LEVEL_LOCK_MASK) == 0) {
+        qDebug() << "HIM: clearing level sticky mask";
         m_mask &= ~HILDON_IM_LEVEL_STICKY_MASK;
       }
     }
@@ -400,9 +482,16 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
   m_lastQtKeyCode = qtkeycode;
 
   if (event->type() == QEvent::KeyRelease || state & STATE_CONTROL_MASK) {
+    qDebug() << "HIM: passthrough key event"
+      << "type:" << event->type()
+      << "ctrl:" << bool(state & STATE_CONTROL_MASK);
+
     //Prevent Symbol Picker for following hints
-    if ((hints & (Qt::ImhFormattedNumbersOnly | Qt::ImhDigitsOnly | Qt::ImhDialableCharactersOnly)))
+    if ((hints & (Qt::ImhFormattedNumbersOnly | Qt::ImhDigitsOnly | Qt::ImhDialableCharactersOnly))) {
+      qDebug() << "HIM: passthrough blocked by input hints";
       return false;
+    }
+
     sendKeyEvent(keywidget, event->type(), state, keysym, keycode);
     return false;
   }
@@ -521,23 +610,6 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
       delete ke;
     } else {
       QCoreApplication::postEvent(keywidget, ke);
-    }
-
-    // start long-press timer
-    if ((event->type() == QEvent::KeyPress) && qtkeycode && !isLongPress) {
-      qDebug() << "HIM: starting long-press timer";
-      m_longPressKeyEvent.reset(new QMaemoKeyEvent(
-        event->type(),
-        event->key(),
-        modifiers,
-        keycode,
-        event->nativeVirtualKey(),
-        state,
-        event->text(),
-        false,
-        static_cast<ushort>(event->text().length())
-      ));
-      m_longPressTimer->start();
     }
 
     //Send the new keysym
@@ -687,58 +759,20 @@ bool QHildonInputContext::parseHildonCommand(xcb_client_message_event_t *event) 
     setClientCursorLocation(msg->offset_is_relative, msg->cursor_offset );
     return true;
   } else if (msg_atom.hildon_enum == HILDON_IM_LONG_PRESS_SETTINGS) {
-    if (const auto *msg = reinterpret_cast<HildonIMLongPressSettingsMessage *>(&event->data); msg->enable_long_press) {
-      m_longPressTimer->setInterval(msg->long_press_timeout > 0 ? msg->long_press_timeout : DEFAULT_LONG_PRESS_TIMEOUT);
-    } else {
-      m_longPressTimer->stop();
-      m_longPressTimer->setInterval(0);
-    }
+    const auto *msg = reinterpret_cast<HildonIMLongPressSettingsMessage *>(&event->data);
+    m_long_press_enabled = msg->enable_long_press;
+    // m_long_press_timeout = msg->long_press_timeout;  // not used
+
+    if (m_long_press_enabled)
+      qDebug() << "long press functionality enabled via system settings";
+    else
+      qDebug() << "long press functionality disabled via system settings";
+
     return true;
   }
 
   return false;
 }
-
-
-
-void QHildonInputContext::onLongPressDetected() {
-  qDebug("HIM: longPressDetected");
-
-  if (m_longPressKeyEvent.isNull() || !m_lastKeyWidget)
-    return;
-
-  int oldMask = m_mask;
-
-  // Update input mask
-  if (m_mask & HILDON_IM_LEVEL_LOCK_MASK)
-    m_mask &= ~(HILDON_IM_LEVEL_LOCK_MASK | HILDON_IM_LEVEL_STICKY_MASK);
-  else
-    m_mask |= HILDON_IM_LEVEL_STICKY_MASK;
-
-  cancelPreedit();
-
-  auto *ke = static_cast<QMaemoKeyEvent *>(m_longPressKeyEvent.data());
-  if (!ke)
-    return;
-
-  // Send key press
-  filterKey(m_lastKeyWidget, ke, true);
-  ke->release();
-  filterKey(m_lastKeyWidget, ke, true);
-
-  qDebug() << "HIM: m_lastCommitString.length() == " << m_lastCommitString.length();
-  if (!m_lastCommitString.isEmpty()) {
-    qDebug() << "HIM: sending Left/Backspace/Right";
-    sendKey(m_lastKeyWidget, Qt::Key_Left);
-    sendKey(m_lastKeyWidget, Qt::Key_Backspace);
-    sendKey(m_lastKeyWidget, Qt::Key_Right);
-  }
-
-  m_longPressKeyEvent.reset();
-  m_mask = oldMask;
-}
-
-
 
 void QHildonInputContext::clearSelection() const {
   qDebug() << "HIM: clearSelection()";
@@ -1132,8 +1166,6 @@ void QHildonInputContext::reset() {
   qDebug() << "HIM: reset()";
 
   cancelPreedit();
-  m_longPressKeyEvent.reset(nullptr);
-  m_longPressTimer->stop();
 
   m_mask = 0;
   m_lastInternalChange = false;

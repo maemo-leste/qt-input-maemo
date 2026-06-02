@@ -86,6 +86,8 @@ private:
   static QGraphicsObject* qDeclarativeTextEdit_cast(QWidget *w);
   static void answerClipboardSelectionQuery(const QWidget *widget);
   void deadKeyToUnicodeCombiningChar(int qtkeycode, QChar &combiningChar, QChar &plainChar);
+private slots:
+  void onLongPressResetState();
 private:
   QHildonEventFilter *m_eventFilter;
   uint32_t m_inputMode = 0;
@@ -101,8 +103,6 @@ private:
   bool lastInternalChange;
   bool m_spaceAfterCommit;
   int m_lastQtKeyCode;
-  QTimer *m_longPressTimer;
-  QScopedPointer<QMaemoKeyEvent> m_longPressKeyEvent;
 
   QChar m_combiningChar;      // Unicode representation of the dead key (combining)
   QChar m_plainCombiningChar; // Unicode representation of the dead key (plain)
@@ -112,4 +112,14 @@ private:
   HildonIMTrigger m_triggerMode = HILDON_IM_TRIGGER_KEYBOARD;
   HildonIMCommitMode m_commitMode;
   HildonIMCommitMode m_lastCommitMode;
+
+  // long press
+  quint32 lastRepeatedKeycode = 0;
+  bool m_long_press_enabled = false;  // Maemo Leste settings -> Text Input -> tein_fi_settings_kbd_long_press
+  uint16_t m_long_press_timeout = 600;
+  bool m_long_press_committed = false;
+  QTimer* m_long_press_hold_cancel_timer;
+  int m_long_press_current_keycode = 0;
+  // keep track of key release during long_press mode - one of them is wrongly emitted. This helps with bookkeeping for state reset.
+  int m_long_press_release_counter = 0;
 };
