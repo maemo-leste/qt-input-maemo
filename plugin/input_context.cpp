@@ -14,6 +14,11 @@
 #define COMPOSE_KEY    Qt::Key_Multi_key   // "Ch" key
 #define LEVEL_KEY      Qt::Key_AltGr       //"Fn" key
 
+static bool isAltRKey(const QKeyEvent *event) {
+  return event->key() == Qt::Key_Alt &&
+         event->nativeVirtualKey() == XK_Alt_R;
+}
+
 //Keyboard layout levels
 #define BASE_LEVEL 0
 #define NUMERIC_LEVEL 2
@@ -209,13 +214,21 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
 
   // 3 Sticky and locking keys initialization
   if (event->type() == QEvent::KeyRelease) {
-    if (qtkeycode == LEVEL_KEY){
+    if (qtkeycode == LEVEL_KEY || isAltRKey(event)){
+      qDebug() << "HIM: updating level sticky/lock state";
+
+      bool wasPressAndRelease = (m_lastQtKeyCode == LEVEL_KEY || m_lastQtKeyCode == Qt::Key_Alt ||
+                                      m_lastQtKeyCode == Qt::Key_AltGr) ||
+                                    (event->nativeVirtualKey() == XK_Alt_R && m_lastQtKeyCode == 0) ||
+                                    (qtkeycode == LEVEL_KEY && m_lastQtKeyCode == 0);
       setMaskState(&m_mask,
-        HILDON_IM_LEVEL_LOCK_MASK,
-        HILDON_IM_LEVEL_STICKY_MASK,
-        m_lastQtKeyCode == LEVEL_KEY);
+                HILDON_IM_LEVEL_LOCK_MASK,
+                HILDON_IM_LEVEL_STICKY_MASK,
+                wasPressAndRelease);
     }
     else if (qtkeycode == Qt::Key_Shift ){
+      qDebug() << "HIM: updating shift sticky/lock state";
+
       setMaskState(&m_mask,
         HILDON_IM_SHIFT_LOCK_MASK,
         HILDON_IM_SHIFT_STICKY_MASK,
@@ -376,7 +389,7 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
         m_mask &= ~HILDON_IM_SHIFT_STICKY_MASK;
       }
     }
-    if (qtkeycode != LEVEL_KEY) {
+    if (qtkeycode != LEVEL_KEY || !isAltRKey(event)) {
       /* If not locked, pressing any character resets level state */
       if ((m_mask & HILDON_IM_LEVEL_LOCK_MASK) == 0) {
         m_mask &= ~HILDON_IM_LEVEL_STICKY_MASK;
@@ -423,7 +436,7 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     commitString = QString();
     lastInternalChange = true;
   } else if (qtkeycode == Qt::Key_Shift || qtkeycode == Qt::Key_AltGr ||
-             qtkeycode == Qt::Key_Control) {
+             qtkeycode == Qt::Key_Alt || qtkeycode == Qt::Key_Control) {
     commitString = QString();
   }
 
