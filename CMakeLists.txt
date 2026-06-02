@@ -25,6 +25,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(XCB REQUIRED xcb)
 pkg_check_modules(XCB_XKB REQUIRED xcb-xkb)
 pkg_check_modules(XCB_KEYSYMS REQUIRED xcb-keysyms)
+pkg_check_modules(XKBCOMMON REQUIRED xkbcommon)
+pkg_check_modules(XKBCOMMON_X11 REQUIRED xkbcommon-x11)
 
 include_directories(${X11_INCLUDE_DIR})
 link_directories(${X11_LIBRARIES})

@@ -1,4 +1,7 @@
 #include "utils-xcb.h"
+
+#include <ctype.h>
+
 #include "utils-hildon.h"
 #include "xcbkeys.h"
 
@@ -7,6 +10,93 @@
 namespace QXcb {
   // extern
   xcb_connection_t* CONNECTION = nullptr;
+
+  xcb_window_t getRootWindow() {
+    return QX11Info::appRootWindow();
+  }
+
+  // xkbcommon state for keysym lookup
+	static xkb_context *xkb_context = nullptr;
+	static xkb_keymap *xkb_keymap = nullptr;
+	static xkb_state *xkb_state = nullptr;
+
+	static bool initXkbState() {
+	  if (xkb_state) return true;
+	  if (!CONNECTION) return false;
+
+	  xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	  if (!xkb_context) {
+	    qWarning() << "Failed to create xkb context";
+	    return false;
+	  }
+
+	  char *rules = nullptr;
+	  char *model = nullptr;
+	  char *layout = nullptr;
+	  char *variant = nullptr;
+	  char *options = nullptr;
+
+	  xcb_intern_atom_cookie_t atomCookie =
+	      xcb_intern_atom(CONNECTION, 0, strlen("_XKB_RULES_NAMES"), "_XKB_RULES_NAMES");
+	  xcb_intern_atom_reply_t *atomReply = xcb_intern_atom_reply(CONNECTION, atomCookie, nullptr);
+	  if (atomReply) {
+	    xcb_get_property_cookie_t propCookie =
+	        xcb_get_property(CONNECTION, 0, getRootWindow(), atomReply->atom, XCB_ATOM_STRING, 0, 1024);
+	    xcb_get_property_reply_t *propReply = xcb_get_property_reply(CONNECTION, propCookie, nullptr);
+	    if (propReply && xcb_get_property_value_length(propReply) > 2) {
+	      char *data = static_cast<char *>(xcb_get_property_value(propReply));
+	      int nitems = xcb_get_property_value_length(propReply);
+	      char *names[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+	      int i = 0;
+	      char *p = data;
+	      char *end = data + nitems;
+	      while (p < end && i < 5) {
+	        names[i] = p;
+	        char *next = static_cast<char *>(memchr(p, '\0', end - p));
+	        if (!next) break;
+	        p = next + 1;
+	        i++;
+	      }
+	      if (names[0]) rules = names[0];
+	      if (names[1]) model = names[1];
+	      if (names[2]) layout = names[2];
+	      if (names[3]) variant = names[3];
+	      if (names[4]) options = names[4];
+	      free(propReply);
+	    }
+	    free(atomReply);
+	  }
+
+	  struct xkb_rule_names xkbNames = { rules, model, layout, variant, options };
+	  xkb_keymap = xkb_keymap_new_from_names(xkb_context, &xkbNames, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	  if (!xkb_keymap) {
+	    qWarning() << "Failed to create xkb keymap";
+	    xkb_context_unref(xkb_context);
+	    xkb_context = nullptr;
+	    return false;
+	  }
+
+	  xkb_state = xkb_state_new(xkb_keymap);
+	  if (!xkb_state) {
+	    qWarning() << "Failed to create xkb state";
+	    xkb_keymap_unref(xkb_keymap);
+	    xkb_context_unref(xkb_context);
+	    xkb_keymap = nullptr;
+	    xkb_context = nullptr;
+	    return false;
+	  }
+
+	  return true;
+	}
+
+	static uint32_t translateStateToXkbMods(uint state) {
+	  uint32_t xkbMods = 0;
+	  if (state & STATE_SHIFT_MASK)
+	    xkbMods |= XKB_MOD_SHIFT;
+	  if (state & STATE_LEVEL_MASK)
+	    xkbMods |= XKB_MOD_LEVEL3;
+	  return xkbMods;
+	}
 
   xcb_window_t findHildonIm() {
     xcb_window_t result = 0;
@@ -287,14 +377,22 @@ namespace QXcb {
 	    return QChar(0x0);
 	  }
 
-	QString translateKeycodeAndState(xcb_keycode_t key,
-	                                 uint state,
-	                                 xkb_keysym_t &keysym)
+  QString translateKeycodeAndState(xcb_keycode_t key,
+                                    uint state,
+                                    xkb_keysym_t &keysym)
 	{
-	  QString result;
-	  if (keysym != XKB_KEY_NoSymbol)
-	    result = maemo5TranslateKeySym(keysym);
+	  if (!initXkbState())
+	    return QString();
 
-	  return result;
-  }
+	  uint32_t xkbMods = translateStateToXkbMods(state);
+	  xkb_state_update_mask(xkb_state, xkbMods, 0, 0, 0, 0);
+
+	  xkb_keysym_t ks = xkb_state_key_get_one_sym(xkb_state, key);
+	  keysym = ks;
+
+	  if (ks != XKB_KEY_NoSymbol)
+	    return maemo5TranslateKeySym(ks);
+
+	  return QString();
+	}
 }

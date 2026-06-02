@@ -26,6 +26,10 @@ target_include_directories(plugin PRIVATE
     ${HIM3_INCLUDE_DIRS}
     ${GTK_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${XCB_XKB_INCLUDE_DIRS}
+    ${XCB_KEYSYMS_INCLUDE_DIRS}
+    ${XKBCOMMON_INCLUDE_DIRS}
+    ${XKBCOMMON_X11_INCLUDE_DIRS}
 )
 
 target_link_libraries(plugin
@@ -36,9 +40,12 @@ target_link_libraries(plugin
         Qt5::GuiPrivate
         ${HIM3_LIBRARIES}
         ${GTK_LIBRARIES}
+        ${X11_LIBRARIES}
         ${XCB_LIBRARIES}
         ${XCB_XKB_LIBRARIES}
         ${XCB_KEYSYMS_LIBRARIES}
+        ${XKBCOMMON_LIBRARIES}
+        ${XKBCOMMON_X11_LIBRARIES}
 )
 
 target_compile_options(plugin PRIVATE ${XCB_CFLAGS_OTHER})
