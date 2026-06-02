@@ -306,7 +306,7 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
   else if (isShifted) {
     xkb_keysym_t keysymOut;
     qDebug() << "commitStr" << commitString;
-    commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_LEVEL_MASK, keysymOut);
+    commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_SHIFT_MASK, keysymOut);
     qDebug() << commitString;
     keysym = keysymOut;
   }
