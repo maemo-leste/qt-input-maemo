@@ -5,6 +5,8 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QDebug>
+#include <QtGlobal>
 #include <QKeyEvent>
 #include <QInputMethodEvent>
 #include <QTextFormat>
@@ -19,6 +21,14 @@
 #include "event_filter.h"
 #include "utils-hildon.h"
 
+// an evil hack to quickly make a KeyRelease from a KeyPress event
+class QMaemoKeyEvent : public QKeyEvent {
+  public:
+    void release() {
+      t = QEvent::KeyRelease;
+    }
+};
+
 class QHildonInputContext : public QPlatformInputContext {
 public:
   QHildonInputContext();
@@ -28,6 +38,7 @@ public:
   // void showSoftKeyboard();
   void showInputPanel() override;
   void hideInputPanel() override;
+  static void sendKeyEvent(QWidget *widget, QEvent::Type type, uint state, uint keyval, quint16 keycode);
   ~QHildonInputContext() override;
 
   bool is_gui = false; // Qt app is GUI or console?
@@ -35,6 +46,11 @@ public:
 
   void setFocusObject(QObject *object) override;
   [[nodiscard]] bool isValid() const override { return true; }
+  bool filterKey(QWidget *keywidget, const QKeyEvent *event, bool isLongPress);
+
+protected:
+  bool filterEvent(const QEvent *event) override;
+  void update(Qt::InputMethodQueries) override;
 
 private slots:
   void onLongPressDetected();
@@ -67,6 +83,7 @@ private:
   static bool qt_sendSpontaneousEvent(QObject *receiver, QEvent *event);
   static QGraphicsObject* qDeclarativeTextEdit_cast(QWidget *w);
   static void answerClipboardSelectionQuery(const QWidget *widget);
+  void deadKeyToUnicodeCombiningChar(int qtkeycode, QChar &combiningChar, QChar &plainChar);
 private:
   QHildonEventFilter *m_eventFilter;
   int m_inputMode = 0;
@@ -83,6 +100,10 @@ private:
   bool m_spaceAfterCommit;
   int m_lastQtKeyCode;
   QTimer *m_longPressTimer;
+  QScopedPointer<QKeyEvent> m_longPressKeyEvent;
+
+  QChar m_combiningChar;      // Unicode representation of the dead key (combining)
+  QChar m_plainCombiningChar; // Unicode representation of the dead key (plain)
 
   QString m_preEditBuffer;
 

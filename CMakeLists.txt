@@ -23,6 +23,8 @@ pkg_check_modules(HIM3 REQUIRED hildon-input-method-framework-3.0)
 find_package(X11 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XCB REQUIRED xcb)
+pkg_check_modules(XCB_XKB REQUIRED xcb-xkb)
+pkg_check_modules(XCB_KEYSYMS REQUIRED xcb-keysyms)
 
 include_directories(${X11_INCLUDE_DIR})
 link_directories(${X11_LIBRARIES})

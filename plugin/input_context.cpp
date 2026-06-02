@@ -10,6 +10,17 @@
 
 #define DEFAULT_LONG_PRESS_TIMEOUT 600
 
+#define GDK_ISO_ENTER  0xfe34
+#define COMPOSE_KEY    Qt::Key_Multi_key   // "Ch" key
+#define LEVEL_KEY      Qt::Key_AltGr       //"Fn" key
+
+//Keyboard layout levels
+#define BASE_LEVEL 0
+#define NUMERIC_LEVEL 2
+#define LOCKABLE_LEVEL 4
+
+static void deadKeyToUnicodeCombiningChar(int qtkeycode, QChar &combiningChar, QChar &plainChar);
+
 QHildonInputContext::QHildonInputContext() :
       m_inputMode(HILDON_GTK_INPUT_MODE_FULL),
       m_lastKeyWidget(nullptr),
@@ -49,16 +60,497 @@ QHildonInputContext::QHildonInputContext() :
   m_longPressTimer->setInterval(DEFAULT_LONG_PRESS_TIMEOUT);
   m_longPressTimer->setSingleShot(true);
   connect(m_longPressTimer, &QTimer::timeout, this, &QHildonInputContext::onLongPressDetected);
+
+  QXcb::clearMappings();
+}
+
+void QHildonInputContext::update(Qt::InputMethodQueries) {
+  // qDebug() << "HIM: update(): lastInternalChange =" << lastInternalChange;
+  updateInputMethodHints();
+  sendInputMode();
+
+  if (lastInternalChange) {
+    //Autocase update
+    checkSentenceStart();
+    lastInternalChange = false;
+  }
+}
+
+bool QHildonInputContext::filterEvent(const QEvent *event) {
+  QWidget *focusWidget = QApplication::focusWidget();
+  if (!focusWidget)
+    return false;
+
+  switch (event->type()){
+    case QEvent::KeyPress:
+    case QEvent::KeyRelease: {
+      m_triggerMode = HILDON_IM_TRIGGER_KEYBOARD;
+      return filterKey(focusWidget, dynamic_cast<const QKeyEvent *>(event), false);
+    }
+    default:
+      break;
+  }
+
+  return false;
+}
+
+/*! \internal
+ * Filters spontaneous keyevents then elaborates them and updates the Hildon Main UI
+ * via xcb. In some cases it creates and posts a new keyevent
+ * as no spontaneous event.
+ *
+ * Converted from Qt4 -> Qt6: https://github.com/community-ssu/qt-x11-maemo/blob/b3282763fc0a95b7f6eddc7b8caf7406003975ac/src/gui/inputmethod/qhildoninputcontext_x11.cpp#L679
+ */
+bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, bool isLongPress) {
+  // Ignore events without extended information.
+  if (event->nativeScanCode() == 0 && event->nativeVirtualKey() == 0)
+    return false;
+
+  const quint32 state = event->nativeModifiers();
+  const quint32 keycode = event->nativeScanCode();
+  auto keysym = static_cast<KeySym>(event->nativeVirtualKey());
+  const int qtkeycode = event->key();
+
+  QWidget *focusWidget = QApplication::focusWidget();
+  Qt::InputMethodHints hints = Qt::ImhNone;
+  if (focusWidget)
+    hints = focusWidget->inputMethodHints();
+
+  Qt::KeyboardModifiers modifiers = event->modifiers();
+  bool isAutoRepeat = event->isAutoRepeat();
+  QString commitString;
+
+  if (event->type() == QEvent::KeyPress)
+    m_lastCommitString.clear();
+
+  // QKeyEvents sent to Qt5 widgets may not always have the auto-repeat flag set correctly.
+  // To handle this, we manually detect auto-repeat by checking if an XCB KeyPress
+  // event for the same keycode is already queued when a KeyRelease is received.
+  // This is a simplified workaround similar to Qt4's approach for X11, and is sufficient
+  // for N900-like X11 servers. Qt's internal key mapping (qkeymapper_x11.cpp) uses
+  // a more robust method, but this lightweight check works for our case.
+  if (!isLongPress) {
+    static quint32 lastRepeatedKeycode = 0;
+
+    if (event->type() == QEvent::KeyRelease) {
+      lastRepeatedKeycode = 0;
+
+      // poll for the next event without blocking
+      xcb_generic_event_t *xcbEvent = xcb_poll_for_event(QXcb::CONNECTION);
+      if (xcbEvent) {
+        if ((xcbEvent->response_type & ~0x80) == XCB_KEY_PRESS) {
+          auto *keyPress = reinterpret_cast<xcb_key_press_event_t *>(xcbEvent);
+          if (keyPress->detail == keycode) {
+            isAutoRepeat = true;
+            lastRepeatedKeycode = keycode;
+          }
+        }
+        free(xcbEvent); // free the polled event
+      }
+    } else if (event->type() == QEvent::KeyPress) {
+      if (lastRepeatedKeycode && lastRepeatedKeycode == keycode)
+        isAutoRepeat = true;
+    }
+  }
+
+  qDebug() << "HIM: filterKey"
+    << (event->type() == QEvent::KeyPress ? "press" : "release")
+    << "Auto:" << isAutoRepeat
+    << "Mask:" << QString::number(m_mask, 16)
+    << "state:" << state
+    << "options:" << m_options
+    << "keycode:" << keycode
+    << "keysym:" << QString::number((quint32)keysym, 16)
+    << "QtKey:" << qtkeycode
+    << "Text:" << event->text()
+    << "(" << event->text().length() << ")";
+
+  // reset static vars when the widget changes
+  if (keywidget != m_lastKeyWidget){
+    m_mask = 0;
+    m_lastKeyWidget = keywidget;
+    m_lastQtKeyCode = 0;
+    m_combiningChar = m_plainCombiningChar = QChar();
+  }
+
+  if (!isAutoRepeat && !isLongPress) {
+    m_longPressTimer->stop();
+    m_longPressKeyEvent.reset(nullptr);
+  }
+
+  // drop auto-repeated keys for COMPOSE_KEY
+  if (qtkeycode == COMPOSE_KEY && isAutoRepeat)
+    return true;
+  if (!qtkeycode)
+    return true;
+
+  //1. a dead key will not be immediately commited, but combined with the next key
+  if ((qtkeycode >= Qt::Key_Dead_Grave && qtkeycode <= Qt::Key_Dead_Horn) && (event->type() == QEvent::KeyPress))
+    m_mask |= HILDON_IM_DEAD_KEY_MASK;
+  else
+    m_mask &= ~HILDON_IM_DEAD_KEY_MASK;
+
+  if (m_mask & HILDON_IM_DEAD_KEY_MASK && m_combiningChar.isNull()) {
+    deadKeyToUnicodeCombiningChar(qtkeycode, m_combiningChar, m_plainCombiningChar);
+    return true;
+  }
+
+  /*2. pressing any key while the compose key is pressed will keep that
+   *   character from being directly submitted to the application. This
+   *   allows the IM process to override the interpretation of the key
+   */
+  if (qtkeycode == COMPOSE_KEY)
+  {
+    if (event->type() == QEvent::KeyPress)
+      m_mask |= HILDON_IM_COMPOSE_MASK;
+    else
+      m_mask &= ~HILDON_IM_COMPOSE_MASK;
+  }
+
+  // 3 Sticky and locking keys initialization
+  if (event->type() == QEvent::KeyRelease) {
+    if (qtkeycode == LEVEL_KEY){
+      setMaskState(&m_mask,
+        HILDON_IM_LEVEL_LOCK_MASK,
+        HILDON_IM_LEVEL_STICKY_MASK,
+        m_lastQtKeyCode == LEVEL_KEY);
+    }
+    else if (qtkeycode == Qt::Key_Shift ){
+      setMaskState(&m_mask,
+        HILDON_IM_SHIFT_LOCK_MASK,
+        HILDON_IM_SHIFT_STICKY_MASK,
+        m_lastQtKeyCode == Qt::Key_Shift);
+    }
+  }
+
+  m_lastQtKeyCode = qtkeycode;
+
+  if (qtkeycode == Qt::Key_Tab){
+    commitString = QLatin1String("\t");
+  }
+
+  // invert the level key when in tele or special mode
+  bool invertLevelKey = false;
+  if ((m_inputMode & HILDON_GTK_INPUT_MODE_FULL) != HILDON_GTK_INPUT_MODE_FULL)
+    invertLevelKey = (m_inputMode & HILDON_GTK_INPUT_MODE_ALPHA) == 0  &&
+                     (m_inputMode & HILDON_GTK_INPUT_MODE_HEXA)  == 0  &&
+                     ((m_inputMode & HILDON_GTK_INPUT_MODE_TELE) ||
+                     (m_inputMode & HILDON_GTK_INPUT_MODE_SPECIAL));
+  bool isShifted = (m_mask & (HILDON_IM_SHIFT_STICKY_MASK | HILDON_IM_SHIFT_LOCK_MASK)) || (state & STATE_SHIFT_MASK);
+  bool isLeveled = (m_mask & (HILDON_IM_LEVEL_STICKY_MASK | HILDON_IM_LEVEL_LOCK_MASK)) || (state & STATE_LEVEL_MASK);
+
+  /* 5. When the level key is in sticky or locked state, translate the
+   *    keyboard state as if that level key was being held down.
+   */
+  /* If the input mode is strictly numeric and the digits are level
+   *  shifted on the layout, it's not necessary for the level key to
+   *  be pressed at all.
+   */
+  if (invertLevelKey || ((m_options & HILDON_IM_AUTOLEVEL_NUMERIC) &&
+    ((m_inputMode & HILDON_GTK_INPUT_MODE_FULL) == HILDON_GTK_INPUT_MODE_NUMERIC))) {
+
+    /* the level key is inverted
+    when level or shift key is pressed use normal level
+    otherwise use numeric level*/
+    if (!isLeveled) {
+      KeySym ks = QXcb::getKeySymForLevel(keycode, NUMERIC_LEVEL);
+      QString string = QXcb::maemo5TranslateKeySym(ks);
+      if (!string.isEmpty()) {
+        keysym = ks;
+        commitString = string;
+      }
+    } else {
+      KeySym ks = QXcb::getKeySymForLevel(keycode, BASE_LEVEL);
+      QString string = QXcb::maemo5TranslateKeySym(ks);
+      if (!string.isEmpty()) {
+        keysym = ks;
+        commitString = string;
+      }
+    }
+  }
+  /* The input is forced to a predetermined level
+   */
+  else if (isLeveled) {
+    xkb_keysym_t keysymOut;
+    commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_LEVEL_MASK, keysymOut);
+    keysym = keysymOut;
+  }
+  else if (m_options & HILDON_IM_LOCK_LEVEL) {
+      KeySym ks = QXcb::getKeySymForLevel(keycode, LOCKABLE_LEVEL);
+      QString string = QXcb::maemo5TranslateKeySym(ks);
+
+    qDebug() << "HIM: LOCK_LEVEL: mapped to KeySym:" << QString::number(int(ks), 16)
+       << "Text length:" << string.length()
+       << "Text:" << string
+       << "First char unicode:"
+       << (string.isEmpty() ? 0xffff : string[0].unicode());
+
+    if (ks && !string.isEmpty() && string.at(0).unicode()) {
+      KeySym lower = NoSymbol;
+      KeySym upper = NoSymbol;
+
+      QXcb::xcbConvertCase(ks, lower, upper);
+
+      if (string.at(0).isPrint()) {
+        if (isShifted) {
+          commitString = string.toUpper();
+          keysym = upper;
+        } else {
+          commitString = string.toLower();
+          keysym = lower;
+        }
+      }
+    }
+  }
+  // 6. Shift lock or holding the shift down forces uppercase, ignoring autocap
+  else if (isShifted) {
+    xkb_keysym_t keysymOut;
+    qDebug() << "commitStr" << commitString;
+    commitString = QXcb::translateKeycodeAndState(static_cast<xcb_keycode_t>(keycode), STATE_LEVEL_MASK, keysymOut);
+    qDebug() << commitString;
+    keysym = keysymOut;
+  }
+
+  /* Hardware keyboard autocapitalization  */
+  if (m_autoUpper && (m_inputMode & HILDON_GTK_INPUT_MODE_AUTOCAP)) {
+    qDebug() << "HIM: Auto-cap";
+    QChar currentChar;
+    KeySym lower = NoSymbol;
+    KeySym upper = NoSymbol;
+
+    if (commitString.isEmpty()) {
+      QString ks = QXcb::maemo5TranslateKeySym(keysym);
+      if (!ks.isEmpty())
+        currentChar = ks.at(0);
+    } else {
+      currentChar = commitString.at(0);
+    }
+
+    QXcb::xcbConvertCase(keysym, lower, upper);
+
+    if (currentChar.isPrint()) {
+      if (state & STATE_SHIFT_MASK) {
+        currentChar = currentChar.toLower();
+        keysym = lower;
+      } else {
+        currentChar = currentChar.toUpper();
+        keysym = upper;
+      }
+      commitString = QString(currentChar); //sent to the widget
+    }
+  }
+  //F. word completion manipulation (for fremantle)
+  if (event->type() == QEvent::KeyPress &&
+    m_lastCommitMode == HILDON_IM_COMMIT_PREEDIT &&
+    !m_preEditBuffer.isNull())
+  {
+    switch (qtkeycode){
+      case Qt::Key_Right:{
+        commitPreEditBuffer();
+        return true;
+      }
+      case Qt::Key_Backspace:
+      case Qt::Key_Up:
+      case Qt::Key_Down:
+      case Qt::Key_Left:{
+        cancelPreedit();
+        return true;
+     }
+
+     case Qt::Key_Return:
+     case Qt::Key_Enter: {
+        cancelPreedit();
+        break;
+     }
+     default: {
+       if (keysym == GDK_ISO_ENTER)
+          cancelPreedit();
+       break;
+     }
+    }
+  }
+
+  //7. Sticky and lock state reset
+  if (event->type() == QEvent::KeyRelease) {
+    if (qtkeycode != Qt::Key_Shift ) {
+      /* If not locked, pressing any character resets shift state */
+      if ((m_mask & HILDON_IM_SHIFT_LOCK_MASK) == 0) {
+        m_mask &= ~HILDON_IM_SHIFT_STICKY_MASK;
+      }
+    }
+    if (qtkeycode != LEVEL_KEY) {
+      /* If not locked, pressing any character resets level state */
+      if ((m_mask & HILDON_IM_LEVEL_LOCK_MASK) == 0) {
+        m_mask &= ~HILDON_IM_LEVEL_STICKY_MASK;
+      }
+    }
+  }
+
+  if (event->type() == QEvent::KeyRelease || state & STATE_CONTROL_MASK) {
+    //Prevent Symbol Picker for following hints
+    if ((hints & (Qt::ImhFormattedNumbersOnly | Qt::ImhDigitsOnly | Qt::ImhDialableCharactersOnly)))
+      return false;
+    sendKeyEvent(keywidget, event->type(), state, keysym, keycode);
+    return false;
+  }
+
+
+  /* 8. Pressing a dead key twice, or if followed by a space, inputs
+   *    the dead key's character representation
+   */
+  if ((m_mask & HILDON_IM_DEAD_KEY_MASK || qtkeycode == Qt::Key_Space) && !m_combiningChar.isNull()) {
+    QChar thisChar, dummy;
+    deadKeyToUnicodeCombiningChar(qtkeycode, thisChar, dummy);
+    if ((thisChar == m_combiningChar) || qtkeycode == Qt::Key_Space)
+      commitString = QString(m_plainCombiningChar);
+    else
+      commitString = QString::fromUtf8(QXcb::XKeysymToStringQt(keysym));
+    m_combiningChar = m_plainCombiningChar = QChar();
+  } else {
+    /* Regular keypress */
+    if (m_mask & HILDON_IM_COMPOSE_MASK) {
+      sendKeyEvent(keywidget, event->type(),state, keysym, keycode);
+      return true;
+    } else if (commitString.isEmpty() && qtkeycode != Qt::Key_Backspace) {
+      commitString = event->text();
+    }
+  }
+
+  /* Control keys should not produce commitString, if they do it's a bug
+     on keymap side and we have to workaround this here */
+  if (qtkeycode == Qt::Key_Return || qtkeycode == Qt::Key_Enter ||
+    keysym == GDK_ISO_ENTER || qtkeycode == Qt::Key_Backspace) {
+    commitString = QString();
+    lastInternalChange = true;
+  } else if (qtkeycode == Qt::Key_Shift || qtkeycode == Qt::Key_AltGr ||
+             qtkeycode == Qt::Key_Control) {
+    commitString = QString();
+  }
+
+  // Shift-Backspace is translated to Shift-Delete, which does not work...
+  if (qtkeycode == Qt::Key_Delete && (modifiers & Qt::ShiftModifier)) {
+    modifiers &= ~Qt::ShiftModifier;
+    commitString.clear();
+  }
+
+  // sanity check
+  if (commitString.length() == 1 && commitString.at(0) == QChar(0))
+    commitString.clear();
+
+  // check for input mode restrictions
+  if (!commitString.isEmpty() && (hints & Qt::ImhExclusiveInputMask)) {
+    for (int i = 0; i < commitString.length(); ++i) {
+      QChar c = commitString.at(i);
+      bool ok = false;
+
+      if (hints & Qt::ImhDigitsOnly)
+        ok |= c.isDigit() || c == QLatin1Char('-');
+      if (hints & Qt::ImhFormattedNumbersOnly)
+        ok |= c.isDigit() || QString::fromLatin1("-.,").contains(c, Qt::CaseSensitive);
+      if (hints & Qt::ImhUppercaseOnly)
+        ok |= c.isLetter() && c.isUpper();
+      if (hints & Qt::ImhLowercaseOnly)
+        ok |= c.isLetter() && c.isLower();
+      if (hints & Qt::ImhDialableCharactersOnly)
+        ok |= c.isDigit() || QString::fromLatin1("#*+pP").contains(c, Qt::CaseSensitive);
+      if (hints & Qt::ImhEmailCharactersOnly)
+        ok = c.isPrint();
+      if (hints & Qt::ImhUrlCharactersOnly)
+        ok = c.isPrint();
+
+      if (!ok) {
+        cancelPreedit();
+        return true;
+      }
+    }
+  }
+
+  if (!commitString.isEmpty()) {
+    //entering a new character cleans the preedit buffer
+    cancelPreedit();
+
+    /* Pressing a dead key followed by a regular key combines to form
+     * an accented character
+     */
+    if (!m_combiningChar.isNull()) {
+        commitString.append(m_combiningChar);//This will be sent to the widget
+        commitString = commitString.normalized(QString::NormalizationForm_C);
+        keysym = QXcb::XStringToKeysymQt(qPrintable(commitString)); //This will be sent to the IM
+    }
+
+    if (!commitString.isEmpty() && isAutoRepeat)
+        return true;
+
+    // Create the new event with the elaborate information,
+    // then it adds the event to the events queue
+
+    qDebug() << "HIM: Committing:" << commitString
+         << "(" + QString::number(commitString.length()) + ")"
+         << "... first:" << (commitString.isEmpty() ? 0 : commitString.at(0).unicode());
+
+    m_lastCommitString = commitString;
+
+    auto *ke = new QKeyEvent(
+      event->type(),
+      qtkeycode,
+      modifiers,
+      keycode,
+      keysym,
+      state,
+      commitString,
+      false,
+      static_cast<ushort>(commitString.size())
+    );
+
+    if (isLongPress) {
+      qDebug() << "HIM: Long press sending" << ke;
+      QCoreApplication::sendEvent(keywidget, ke);
+      delete ke;
+    } else {
+      QCoreApplication::postEvent(keywidget, ke);
+    }
+
+    // start long-press timer
+    if ((event->type() == QEvent::KeyPress) && qtkeycode && !isLongPress) {
+      qDebug() << "HIM: starting long-press timer";
+      m_longPressKeyEvent.reset(new QKeyEvent(
+        event->type(),
+        event->key(),
+        modifiers,
+        keycode,
+        event->nativeVirtualKey(),
+        state,
+        event->text(),
+        false,
+        static_cast<ushort>(event->text().length())
+      ));
+      m_longPressTimer->start();
+    }
+
+    //Send the new keysym
+    sendKeyEvent(keywidget, event->type(), state, keysym, keycode);
+
+    /* Non-printable characters invalidate any previous dead keys */
+    if (qtkeycode != Qt::Key_Shift)
+        m_combiningChar = m_plainCombiningChar = QChar();
+
+    lastInternalChange = true;
+    return true;
+  } else {
+    //Send the new keysym
+    sendKeyEvent(keywidget, event->type(), state, keysym, keycode);
+    return false;
+  }
 }
 
 bool QHildonInputContext::parseHildonCommand(xcb_client_message_event_t *event) {
   const QHildonIMAtom msg_atom = HILDON_ATOM_MAP[event->type];
   const auto message_format = event->format;
 
-  qDebug() << "HIM: parse" << HILDON_ATOM_MAP[event->type].name;
+  // qDebug() << "HIM: parse" << HILDON_ATOM_MAP[event->type].name;
 
   if (msg_atom.hildon_enum == HILDON_IM_INSERT_UTF8 && message_format == HILDON_IM_INSERT_UTF8_FORMAT) {
-    qDebug() << "HIM: parse( HILDON_IM_INSERT_UTF8_FORMAT )";
+    // qDebug() << "HIM: parse( HILDON_IM_INSERT_UTF8_FORMAT )";
 
     const auto *msg = reinterpret_cast<HildonIMInsertUtf8Message *>(&event->data);
     insertUtf8(msg->msg_flag, QString::fromUtf8(msg->utf8_str));
@@ -194,37 +686,46 @@ bool QHildonInputContext::parseHildonCommand(xcb_client_message_event_t *event) 
   return false;
 }
 
-void QHildonInputContext::onLongPressDetected() {
-  qDebug("HIM: longPressDetected @TODO: implement me");
 
-  // if (longPressKeyEvent.isNull() || !lastKeyWidget)
-  //   return;
-  //
-  // int oldMask = m_mask;
-  //
-  // if (m_mask & HILDON_IM_LEVEL_LOCK_MASK)
-  //   m_mask &= ~(HILDON_IM_LEVEL_LOCK_MASK | HILDON_IM_LEVEL_STICKY_MASK);
-  // else
-  //   m_mask |= HILDON_IM_LEVEL_STICKY_MASK;
-  //
-  // cancelPreedit();
-  //
-  // MyKeyEventEx *ke = static_cast<MyKeyEventEx *>(longPressKeyEvent.data());
-  // filterKey(lastKeyWidget, ke, true);
-  // ke->release();
-  // filterKey(lastKeyWidget, ke, true);
-  //
-  // qDebug() << "HIM: lastCommitString.lenght() == " << lastCommitString.length();
-  // if (!m_lastCommitString.isEmpty()) {
-  //   qDebug() << "HIM: sending Left/Backspace/Right";
-  //   sendKey(lastKeyWidget, Qt::Key_Left);
-  //   sendKey(lastKeyWidget, Qt::Key_Backspace);
-  //   sendKey(lastKeyWidget, Qt::Key_Right);
-  // }
-  //
-  // longPressKeyEvent.reset(0);
-  // m_mask = oldMask;
+
+void QHildonInputContext::onLongPressDetected() {
+  qDebug("HIM: longPressDetected");
+
+  if (m_longPressKeyEvent.isNull() || !m_lastKeyWidget)
+    return;
+
+  int oldMask = m_mask;
+
+  // Update input mask
+  if (m_mask & HILDON_IM_LEVEL_LOCK_MASK)
+    m_mask &= ~(HILDON_IM_LEVEL_LOCK_MASK | HILDON_IM_LEVEL_STICKY_MASK);
+  else
+    m_mask |= HILDON_IM_LEVEL_STICKY_MASK;
+
+  cancelPreedit();
+
+  auto *ke = static_cast<QMaemoKeyEvent *>(m_longPressKeyEvent.data());
+  if (!ke)
+    return;
+
+  // Send key press
+  filterKey(m_lastKeyWidget, ke, true);
+  ke->release();
+  filterKey(m_lastKeyWidget, ke, true);
+
+  qDebug() << "HIM: m_lastCommitString.length() == " << m_lastCommitString.length();
+  if (!m_lastCommitString.isEmpty()) {
+    qDebug() << "HIM: sending Left/Backspace/Right";
+    sendKey(m_lastKeyWidget, Qt::Key_Left);
+    sendKey(m_lastKeyWidget, Qt::Key_Backspace);
+    sendKey(m_lastKeyWidget, Qt::Key_Right);
+  }
+
+  m_longPressKeyEvent.reset();
+  m_mask = oldMask;
 }
+
+
 
 void QHildonInputContext::clearSelection() const {
   qDebug() << "HIM: clearSelection()";
@@ -253,7 +754,7 @@ void QHildonInputContext::clearSelection() const {
 }
 
 void QHildonInputContext::cancelPreedit() {
-  qDebug() << "HIM: cancelPreedit()";
+  // qDebug() << "HIM: cancelPreedit()";
 
   QWidget *w = focusWidget();
   if (!w)
@@ -268,7 +769,7 @@ void QHildonInputContext::cancelPreedit() {
 }
 
 void QHildonInputContext::sendHildonCommand(const HildonIMCommand cmd, const QWidget *widget) const {
-  qDebug() << "sendHildonCommand" << cmd;
+  // qDebug() << "sendHildonCommand" << cmd;
   xcb_window_t hildon_im_window = QXcb::findHildonIm();
   if (!hildon_im_window) {
     qWarning() << "sendHildonCommand: could not find hildon_im_window";
@@ -410,7 +911,7 @@ void QHildonInputContext::sendInputMode() const {
   msg->input_mode = static_cast<HildonGtkInputMode>(m_inputMode);
   msg->default_input_mode = HILDON_GTK_INPUT_MODE_FULL;
 
-  qDebug() << "sendInputMode()";
+  // qDebug() << "sendInputMode()";
   xcb_send_event(QXcb::CONNECTION, 0, hildon_im_window, 0, reinterpret_cast<const char *>(event));
   xcb_flush(QXcb::CONNECTION); // @TODO: flush needed?
   free(event);
@@ -466,7 +967,7 @@ void QHildonInputContext::updateInputMethodHints() {
 void QHildonInputContext::setFocusObject(QObject *object) {
   const auto w = qobject_cast<QWidget *>(object);
   if (!w) {
-    qDebug() << "Focus cleared.";
+    // qDebug() << "Focus cleared.";
     return;
   }
 
@@ -485,7 +986,7 @@ void QHildonInputContext::setFocusObject(QObject *object) {
   // it is also activated, which essentially steals our focus.
   // The same happens for the symbol picker.
   // This is a bug in the HIM, that we try to work around here.
-  qDebug() << "Focus set on object:" << object_name;
+  // qDebug() << "Focus set on object:" << object_name;
   m_currentFocus = w;
 
   // Workaround for the GraphicsView.
@@ -606,8 +1107,8 @@ void QHildonInputContext::sendSurrounding(bool sendAllContents) {
 //   // QWidget *newFocus = resolveFocusWidget(QInputContext::focusWidget());
 //   // if (realFocus && (newFocus != realFocus)) {
 //   //   cancelPreedit();
-//   //   longPressKeyEvent.reset(0);
-//   //   longPressTimer->stop();
+//   //   m_longPressKeyEvent.reset(0);
+//   //   m_longPressTimer->stop();
 //   //   realFocus = newFocus;
 //   //   updateInputMethodHints();
 //   // }
@@ -615,7 +1116,7 @@ void QHildonInputContext::sendSurrounding(bool sendAllContents) {
 // }
 
 void QHildonInputContext::showInputPanel() {
-  qDebug() << "QHildonInputContext::showInputPanel";
+  // qDebug() << "QHildonInputContext::showInputPanel";
   if (!m_currentFocus)
     return;
 
@@ -646,7 +1147,7 @@ void QHildonInputContext::setCommitMode(HildonIMCommitMode mode, bool clearPreEd
 Updates the IM with the autocap state at the active cursor position
  */
 void QHildonInputContext::checkSentenceStart() {
-  qDebug() << "HIM: checkSentenceStart()";
+  // qDebug() << "HIM: checkSentenceStart()";
 
   if (!(m_options & HILDON_IM_AUTOCASE))
     return;
@@ -873,6 +1374,70 @@ QGraphicsObject* QHildonInputContext::qDeclarativeTextEdit_cast(QWidget *w) {
     }
   }
   return nullptr;
+}
+
+void QHildonInputContext::deadKeyToUnicodeCombiningChar(int qtkeycode, QChar &combiningChar, QChar &plainChar) {
+  plainChar = m_combiningChar = QChar();
+
+  switch (qtkeycode) {
+    case Qt::Key_Dead_Grave:            plainChar = QChar(0x0060); m_combiningChar = QChar(0x0300); break;
+    case Qt::Key_Dead_Acute:            plainChar = QChar(0x00b4); m_combiningChar = QChar(0x0301); break;
+    case Qt::Key_Dead_Circumflex:       plainChar = QChar(0x005e); m_combiningChar = QChar(0x0302); break;
+    case Qt::Key_Dead_Tilde:            plainChar = QChar(0x007e); m_combiningChar = QChar(0x0303); break;
+    case Qt::Key_Dead_Macron:           plainChar = QChar(0x00af); m_combiningChar = QChar(0x0304); break;
+    case Qt::Key_Dead_Breve:            plainChar = QChar(0x02d8); m_combiningChar = QChar(0x0306); break;
+    case Qt::Key_Dead_Abovedot:         plainChar = QChar(0x02d9); m_combiningChar = QChar(0x0307); break;
+    case Qt::Key_Dead_Diaeresis:        plainChar = QChar(0x00a8); m_combiningChar = QChar(0x0308); break;
+    case Qt::Key_Dead_Abovering:        plainChar = QChar(0x00b0); m_combiningChar = QChar(0x030a); break;
+    case Qt::Key_Dead_Doubleacute:      plainChar = QChar(0x0022); m_combiningChar = QChar(0x030b); break;
+    case Qt::Key_Dead_Caron:            plainChar = QChar(0x02c7); m_combiningChar = QChar(0x030c); break;
+    case Qt::Key_Dead_Cedilla:          plainChar = QChar(0x00b8); m_combiningChar = QChar(0x0327); break;
+    case Qt::Key_Dead_Ogonek:           plainChar = QChar(0x02db); m_combiningChar = QChar(0x0328); break;
+    case Qt::Key_Dead_Iota:             break; // Cannot be combined
+    case Qt::Key_Dead_Voiced_Sound:     break; // Cannot be combined
+    case Qt::Key_Dead_Semivoiced_Sound: break; // Cannot be combined
+    case Qt::Key_Dead_Belowdot:         plainChar = QChar(0x02d4); m_combiningChar = QChar(0x0323); break;
+    case Qt::Key_Dead_Hook:             plainChar = QChar(0x02c0); m_combiningChar = QChar(0x0309); break;
+    case Qt::Key_Dead_Horn:             m_combiningChar = QChar(0x031b); break; // no plain char
+    default:                            break; // unknown dead key
+  }
+}
+
+void QHildonInputContext::sendKeyEvent(QWidget *widget, QEvent::Type type, uint state, uint keyval, quint16 keycode) {
+  xcb_window_t hildon_im_window = QXcb::findHildonIm();
+  if (!hildon_im_window)
+    return;
+
+  auto *event = static_cast<xcb_client_message_event_t *>(calloc(32, 1));
+  if (!event) {
+    qWarning("sendKeyEvent: could not allocate memory to send event");
+    return;
+  }
+
+  event->response_type = XCB_CLIENT_MESSAGE;
+  event->format = HILDON_IM_KEY_EVENT_FORMAT;
+  event->type = QXcb::hildon_atom(HILDON_IM_KEY_EVENT).xcb_atom;
+  event->window = hildon_im_window;
+
+  auto *msg = reinterpret_cast<HildonIMKeyEventMessage *>(&event->data.data32[0]);
+  const int winId = static_cast<int>(widget->window()->winId());
+  msg->input_window = winId;
+  msg->state = state;
+  msg->keyval = keyval;
+  msg->hardware_keycode = keycode;
+
+  switch (type) {
+    case QEvent::KeyPress:   msg->type = XCB_KEY_PRESS; break;
+    case QEvent::KeyRelease: msg->type = XCB_KEY_RELEASE; break;
+    default:
+      qWarning("sendKeyEvent: unsupported QEvent type");
+    free(event);
+    return;
+  }
+
+  xcb_send_event(QXcb::CONNECTION, 0, hildon_im_window, XCB_EVENT_MASK_NO_EVENT, reinterpret_cast<const char *>(event));
+  xcb_flush(QXcb::CONNECTION);
+  free(event);
 }
 
 QHildonInputContext::~QHildonInputContext() {

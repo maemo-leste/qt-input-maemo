@@ -36,7 +36,9 @@ target_link_libraries(plugin
         Qt5::GuiPrivate
         ${HIM3_LIBRARIES}
         ${GTK_LIBRARIES}
-        ${X11_LIBRARIES} ${XCB_LIBRARIES}
+        ${XCB_LIBRARIES}
+        ${XCB_XKB_LIBRARIES}
+        ${XCB_KEYSYMS_LIBRARIES}
 )
 
 target_compile_options(plugin PRIVATE ${XCB_CFLAGS_OTHER})
