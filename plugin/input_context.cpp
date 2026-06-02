@@ -223,8 +223,6 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     }
   }
 
-  m_lastQtKeyCode = qtkeycode;
-
   if (qtkeycode == Qt::Key_Tab){
     commitString = QLatin1String("\t");
   }
@@ -386,6 +384,8 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     }
   }
 
+  m_lastQtKeyCode = qtkeycode;
+
   if (event->type() == QEvent::KeyRelease || state & STATE_CONTROL_MASK) {
     //Prevent Symbol Picker for following hints
     if ((hints & (Qt::ImhFormattedNumbersOnly | Qt::ImhDigitsOnly | Qt::ImhDialableCharactersOnly)))
@@ -513,7 +513,7 @@ bool QHildonInputContext::filterKey(QWidget *keywidget, const QKeyEvent *event, 
     // start long-press timer
     if ((event->type() == QEvent::KeyPress) && qtkeycode && !isLongPress) {
       qDebug() << "HIM: starting long-press timer";
-      m_longPressKeyEvent.reset(new QKeyEvent(
+      m_longPressKeyEvent.reset(new QMaemoKeyEvent(
         event->type(),
         event->key(),
         modifiers,
@@ -1114,6 +1114,24 @@ void QHildonInputContext::sendSurrounding(bool sendAllContents) {
 //   // }
 //   // sendHildonCommand(HILDON_IM_SETNSHOW, QInputContext::focusWidget());
 // }
+
+void QHildonInputContext::reset() {
+  qDebug() << "HIM: reset()";
+
+  cancelPreedit();
+  m_longPressKeyEvent.reset(nullptr);
+  m_longPressTimer->stop();
+
+  m_mask = 0;
+  m_lastInternalChange = false;
+  m_combiningChar = m_plainCombiningChar = QChar();
+
+  if (m_currentFocus) {
+    sendHildonCommand(HILDON_IM_CLEAR, m_currentFocus);
+  }
+
+  updateInputMethodHints();
+}
 
 void QHildonInputContext::showInputPanel() {
   // qDebug() << "QHildonInputContext::showInputPanel";

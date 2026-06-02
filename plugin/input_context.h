@@ -24,6 +24,7 @@
 // an evil hack to quickly make a KeyRelease from a KeyPress event
 class QMaemoKeyEvent : public QKeyEvent {
   public:
+    using QKeyEvent::QKeyEvent;
     void release() {
       t = QEvent::KeyRelease;
     }
@@ -38,6 +39,7 @@ public:
   // void showSoftKeyboard();
   void showInputPanel() override;
   void hideInputPanel() override;
+  void reset() override;
   static void sendKeyEvent(QWidget *widget, QEvent::Type type, uint state, uint keyval, quint16 keycode);
   ~QHildonInputContext() override;
 
@@ -100,7 +102,7 @@ private:
   bool m_spaceAfterCommit;
   int m_lastQtKeyCode;
   QTimer *m_longPressTimer;
-  QScopedPointer<QKeyEvent> m_longPressKeyEvent;
+  QScopedPointer<QMaemoKeyEvent> m_longPressKeyEvent;
 
   QChar m_combiningChar;      // Unicode representation of the dead key (combining)
   QChar m_plainCombiningChar; // Unicode representation of the dead key (plain)
