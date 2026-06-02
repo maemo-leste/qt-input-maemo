@@ -86,7 +86,7 @@ private:
   void deadKeyToUnicodeCombiningChar(int qtkeycode, QChar &combiningChar, QChar &plainChar);
 private:
   QHildonEventFilter *m_eventFilter;
-  int m_inputMode = 0;
+  uint32_t m_inputMode = 0;
   QWidget* m_currentFocus = nullptr;
   QWidget* m_lastFocus = nullptr;
   QWidget* m_lastKeyWidget = nullptr;
