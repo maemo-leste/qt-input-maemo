@@ -16,9 +16,11 @@ namespace QXcb {
   }
 
   // xkbcommon state for keysym lookup
-	static xkb_context *xkb_context = nullptr;
-	static xkb_keymap *xkb_keymap = nullptr;
-	static xkb_state *xkb_state = nullptr;
+  static xkb_context *xkb_context = nullptr;
+  static xkb_keymap *xkb_keymap = nullptr;
+  static xkb_state *xkb_state = nullptr;
+  static xkb_mod_index_t xkb_shift_index = XKB_MOD_INVALID;
+  static xkb_layout_index_t xkb_base_layout = 0;
 
 	static bool initXkbState() {
 	  if (xkb_state) return true;
@@ -86,16 +88,28 @@ namespace QXcb {
 	    return false;
 	  }
 
-	  return true;
-	}
+    // Look up the shift modifier index dynamically
+    xkb_shift_index = xkb_keymap_mod_get_index(xkb_keymap, XKB_MOD_NAME_SHIFT);
 
-	static uint32_t translateStateToXkbMods(uint state) {
-	  uint32_t xkbMods = 0;
-	  if (state & STATE_SHIFT_MASK)
-	    xkbMods |= XKB_MOD_SHIFT;
-	  if (state & STATE_LEVEL_MASK)
-	    xkbMods |= XKB_MOD_LEVEL3;
-	  return xkbMods;
+    return true;
+  }
+
+  xcb_keysym_t XKeycodeToKeysym(const int keycode) {
+	  const xcb_setup_t *setup = xcb_get_setup(CONNECTION);
+	  xcb_generic_error_t *error = nullptr;
+
+	  const int mincode = setup->min_keycode;
+	  const int maxcode = setup->max_keycode;
+
+	  const xcb_get_keyboard_mapping_cookie_t cookie =
+        xcb_get_keyboard_mapping(CONNECTION, mincode, maxcode - mincode + 1);
+	  xcb_get_keyboard_mapping_reply_t *reply = xcb_get_keyboard_mapping_reply(CONNECTION, cookie, &error);
+	  if (error || !reply) {
+	    qWarning("xcb_get_keyboard_mapping_reply failed");
+	    return 0;
+	  }
+
+	  return xcb_keycode_to_keysym(setup, reply, keycode);
 	}
 
   xcb_window_t findHildonIm() {
@@ -140,23 +154,6 @@ namespace QXcb {
 
     // qDebug() << "got hildon IM window id" << result;
     return result;
-  }
-
-  xcb_keysym_t XKeycodeToKeysym(const int keycode) {
-    const xcb_setup_t *setup = xcb_get_setup(CONNECTION);
-    xcb_generic_error_t *error = nullptr;
-
-    const int mincode = setup->min_keycode;
-    const int maxcode = setup->max_keycode;
-
-    const xcb_get_keyboard_mapping_cookie_t cookie = xcb_get_keyboard_mapping(CONNECTION, mincode, maxcode - mincode + 1);
-    xcb_get_keyboard_mapping_reply_t *reply = xcb_get_keyboard_mapping_reply(CONNECTION, cookie, &error);
-    if (error || !reply) {
-      qWarning("xcb_get_keyboard_mapping_reply failed");
-      return 0;
-    }
-
-    return xcb_keycode_to_keysym(setup, reply, keycode);
   }
 
   void initialiseHildonAtoms() {
@@ -377,22 +374,54 @@ namespace QXcb {
 	    return QChar(0x0);
 	  }
 
-  QString translateKeycodeAndState(xcb_keycode_t key,
-                                    uint state,
-                                    xkb_keysym_t &keysym)
-	{
-	  if (!initXkbState())
-	    return QString();
+QString translateKeycodeAndState(xcb_keycode_t key,
+                                  uint state,
+                                  xkb_keysym_t &keysym)
+{
+  if (!initXkbState())
+    return QString();
 
-	  uint32_t xkbMods = translateStateToXkbMods(state);
-	  xkb_state_update_mask(xkb_state, xkbMods, 0, 0, 0, 0);
+  xkb_mod_mask_t depressed_mods = 0;
+  xkb_mod_mask_t latched_mods = 0;
+  xkb_mod_mask_t locked_mods = 0;
+  xkb_layout_index_t depressed_layout = xkb_base_layout;
 
-	  xkb_keysym_t ks = xkb_state_key_get_one_sym(xkb_state, key);
-	  keysym = ks;
+  if (xkb_shift_index != XKB_MOD_INVALID) {
+    if (state & STATE_SHIFT_MASK) {
+      depressed_mods |= (1u << xkb_shift_index);
+    }
+  }
+  if (state & STATE_LEVEL_MASK) {
+    depressed_layout = 1;
+  }
 
-	  if (ks != XKB_KEY_NoSymbol)
-	    return maemo5TranslateKeySym(ks);
+  xkb_state_update_mask(xkb_state, depressed_mods, latched_mods, locked_mods, depressed_layout, 0, 0);
 
-	  return QString();
-	}
+  xkb_keysym_t ks = xkb_state_key_get_one_sym(xkb_state, key);
+  keysym = ks;
+
+  if (ks != XKB_KEY_NoSymbol)
+    return maemo5TranslateKeySym(ks);
+
+  return QString();
+}
+
+  const char *XKeysymToStringQt(const KeySym keysym) {
+    for (size_t i = 0; keysym_table[i].name != nullptr; ++i) {
+      if (keysym_table[i].keysym == keysym)
+        return keysym_table[i].name;
+    }
+    return nullptr;
+  }
+
+  KeySym XStringToKeysymQt(const char *name) {
+    if (!name) return XCB_NO_SYMBOL;
+
+    for (size_t i = 0; keysym_table[i].name != nullptr; ++i) {
+      if (std::strcmp(keysym_table[i].name, name) == 0)
+        return keysym_table[i].keysym;
+    }
+    return XCB_NO_SYMBOL;
+  }
+
 }
