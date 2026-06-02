@@ -374,37 +374,64 @@ namespace QXcb {
 	    return QChar(0x0);
 	  }
 
-QString translateKeycodeAndState(xcb_keycode_t key,
-                                  uint state,
-                                  xkb_keysym_t &keysym)
-{
-  if (!initXkbState())
-    return QString();
+  QString translateKeycodeAndState(xcb_keycode_t key, uint state, xkb_keysym_t &keysym) {
+	  xkb_keysym_t ks;
 
-  xkb_mod_mask_t depressed_mods = 0;
-  xkb_mod_mask_t latched_mods = 0;
-  xkb_mod_mask_t locked_mods = 0;
-  xkb_layout_index_t depressed_layout = xkb_base_layout;
+	  if (state & STATE_LEVEL_MASK) {
+	    const xcb_setup_t *setup = xcb_get_setup(CONNECTION);
+	    if (!setup)
+	      return QString();
 
-  if (xkb_shift_index != XKB_MOD_INVALID) {
-    if (state & STATE_SHIFT_MASK) {
-      depressed_mods |= (1u << xkb_shift_index);
-    }
-  }
-  if (state & STATE_LEVEL_MASK) {
-    depressed_layout = 1;
-  }
+	    xcb_get_keyboard_mapping_cookie_t cookie =
+          xcb_get_keyboard_mapping(CONNECTION, setup->min_keycode, setup->max_keycode - setup->min_keycode + 1);
+	    xcb_get_keyboard_mapping_reply_t *mapping =
+          xcb_get_keyboard_mapping_reply(CONNECTION, cookie, nullptr);
+	    if (mapping && mapping->keysyms_per_keycode > 3) {
+	      xcb_keysym_t *keySyms = xcb_keycode_to_keysyms(setup, mapping, key);
+	      if (keySyms) {
+	        for (uint8_t i = 3; i < mapping->keysyms_per_keycode; i++) {
+	          xcb_keysym_t ks = keySyms[i];
+	          if (ks != XCB_NO_SYMBOL) {
+	            xcb_keysym_t base = keySyms[0];
+	            xcb_keysym_t shifted = keySyms[1];
+	            if (ks != base && ks != shifted) {
+	              keysym = ks;
+	              free(mapping);
+	              return maemo5TranslateKeySym(ks);
+	            }
+	          }
+	        }
+	      }
+	    }
+	    if (mapping)
+	      free(mapping);
+	    return QString();
+	  }
 
-  xkb_state_update_mask(xkb_state, depressed_mods, latched_mods, locked_mods, depressed_layout, 0, 0);
+	  if (!initXkbState())
+	    return QString();
 
-  xkb_keysym_t ks = xkb_state_key_get_one_sym(xkb_state, key);
-  keysym = ks;
+	  xkb_mod_mask_t depressed_mods = 0;
+	  xkb_mod_mask_t latched_mods = 0;
+	  xkb_mod_mask_t locked_mods = 0;
+	  xkb_layout_index_t depressed_layout = xkb_base_layout;
 
-  if (ks != XKB_KEY_NoSymbol)
-    return maemo5TranslateKeySym(ks);
+	  if (xkb_shift_index != XKB_MOD_INVALID) {
+	    if (state & STATE_SHIFT_MASK) {
+	      depressed_mods |= (1u << xkb_shift_index);
+	    }
+	  }
 
-  return QString();
-}
+	  xkb_state_update_mask(xkb_state, depressed_mods, latched_mods, locked_mods, depressed_layout, 0, 0);
+
+	  ks = xkb_state_key_get_one_sym(xkb_state, key);
+	  keysym = ks;
+
+	  if (ks != XKB_KEY_NoSymbol)
+	    return maemo5TranslateKeySym(ks);
+
+	  return QString();
+	}
 
   const char *XKeysymToStringQt(const KeySym keysym) {
     for (size_t i = 0; keysym_table[i].name != nullptr; ++i) {
